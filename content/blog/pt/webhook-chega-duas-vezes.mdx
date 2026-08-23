@@ -1,0 +1,108 @@
+---
+title: 'O webhook chega duas vezes, e o e-mail sai duas vezes'
+date: '2026-08-23'
+description: 'Reentrega de webhook não é defeito, é o gateway cumprindo o que prometeu. O que quebra quase nunca é o update no banco: é o e-mail, o push e a cobrança pendurados nele.'
+tags: ['Backend', 'Arquitetura', 'Engenharia']
+---
+
+# O webhook chega duas vezes, e o e-mail sai duas vezes
+
+O webhook de pagamento do iBolão não acredita no que o evento diz. Ele pega o id que veio, pergunta pro gateway qual é o status daquele pagamento agora, e usa a resposta.
+
+Isso custa uma chamada HTTP a mais em toda entrega. Eu pago de propósito.
+
+Porque o evento que chegou não é o único que vai chegar. O mesmo pagamento bate na sua API mais de uma vez, e as entregas não vêm necessariamente na ordem em que os fatos aconteceram.
+
+<TwoDoorsDiagram locale="pt" />
+
+E isso não é sobre bolão nem sobre gateway. É sobre uma pergunta que quase nunca aparece na revisão de código, e que decide se o seu handler está pronto ou não: o que acontece se isso rodar duas vezes?
+
+## O gateway reenvia de propósito
+
+O gateway te manda o evento e espera o seu `200`. Se você demorou, se a rede engasgou, se o container reiniciou no meio do processamento, ele não recebeu confirmação nenhuma. Do lado dele existem duas hipóteses: você processou e a resposta se perdeu, ou você nunca processou. Ele não consegue separar as duas, e a escolha é sempre a mesma: mandar de novo.
+
+Isso não é o gateway sendo mal feito. É ele preferindo entregar demais a entregar de menos.
+
+Pensa numa cozinha de restaurante. O garçom grita o pedido pela janela e espera o cozinheiro responder "saiu". Se não escuta resposta, ele grita de novo. Ele não sabe se o cozinheiro ouviu e ficou calado, ou se não ouviu nada, e o prejuízo de gritar duas vezes parece bem menor que o de a mesa ficar sem comer. Todo sistema decente de entrega de evento funciona assim. `at-least-once` é o default do mundo real, e "exatamente uma vez" quase sempre é marketing em cima de um dedupe que alguém implementou do lado de dentro.
+
+Num sistema de vendas de alta concorrência que eu mantive, isso deixou marca. A integração de pagamento só parou de gerar cobrança duplicada e baixa de estoque duplicada quando os webhooks viraram idempotentes de fato, não quando alguém pediu pro gateway parar de reentregar.
+
+Você já viu esse comportamento longe de pagamento. SQS entrega pelo menos uma vez e diz isso na documentação. O cliente HTTP com retry automático que dispara de novo depois do timeout, enquanto a primeira requisição ainda está viva do outro lado. O cron que roda em duas máquinas porque a primeira não morreu direito. O consumidor que reprocessa a partição inteira depois de um rebalance. Em todos, a mesma pergunta serve.
+
+## Gravar o valor final aguenta repetição. Somar e subtrair, não.
+
+O teste é rápido de fazer de cabeça. Se eu rodar isso mil vezes, o resultado é o mesmo de rodar uma vez?
+
+`status = 'APPROVED'` sobrevive. `tier = 'PRO'` e `maxMembers = 50` sobrevivem. São valores finais, não instruções de movimento.
+
+`qtd = qtd - 1` não sobrevive. Cada execução empurra o número mais um passo.
+
+Essa é a razão de o handler do iBolão gravar valor absoluto em vez de incremento. Escrever o estado final é a diferença entre um update que pode rodar de novo sem consequência e um que precisa de proteção em volta. A escolha some no diff, porque as duas versões têm o mesmo tamanho e passam nos mesmos testes, e é exatamente por isso que ela merece estar escrita em algum lugar. A pessoa que precisar de um contador ali daqui a um ano troca o valor final por um incremento sem perceber o que estava sustentando aquilo.
+
+No post sobre o overselling eu contei o caso oposto. Lá a operação de venda era exatamente o `qtd - 1`, e nenhum valor absoluto salvava. Resolvemos com `SELECT ... FOR UPDATE`, e vale separar bem as duas coisas, porque elas se parecem e não são a mesma: **lock impede duas execuções ao mesmo tempo. Idempotência impede que duas execuções, mesmo enfileiradas e bem comportadas, produzam dois efeitos.** Um webhook reentregue três minutos depois não disputa lock com ninguém. Ele chega sozinho, encontra tudo livre, e faz de novo.
+
+## O que quebra é o que sai do banco
+
+O `update` você repete à vontade. O e-mail não.
+
+Esse é o ponto que escapa, porque a conversa sobre idempotência quase sempre para no banco. O time revisa a transação, confirma que o estado final é o mesmo, e dá a coisa por resolvida. Só que pendurado naquele mesmo bloco costuma ter uma linha que manda um e-mail de confirmação, e essa linha não tem estado final nenhum: cada execução produz um e-mail novo.
+
+<SideEffectSplitDiagram locale="pt" />
+
+O usuário recebe dois "pagamento confirmado" pro mesmo pagamento. Não corrompeu dado, não cobrou duas vezes, e mesmo assim estragou alguma coisa: ele agora desconfia do primeiro. Volta pro cozinheiro. A comanda escrita na mesa aguenta o garçom gritar dez vezes, continua um prato. O bife que já foi pra chapa é outra história. Bife não desfrita.
+
+A lista do que não desfrita é sempre parecida, e é sempre a parte que ninguém olha no diff:
+
+E-mail transacional. Push. A mensagem de WhatsApp. A cobrança de verdade no cartão. O evento publicado no SNS, que do outro lado vira mais efeito colateral em serviço que você nem mantém. O incremento da métrica de faturamento no dashboard. O item liberado no carrinho. O cupom gerado.
+
+O update é a parte do handler que aguenta repetição. Todo o resto é o que precisa de proteção, e escapa justamente porque não está no banco e não aparece como diferença nenhuma quando você lê o código.
+
+## Deixe o banco dizer se já processou
+
+Duas famílias resolvem isso, e vale saber qual você está usando.
+
+**Dedupe pelo id do evento.** Uma tabela com constraint de unicidade no id que o gateway mandou. Você insere antes de processar. Se a inserção estourar violação de unique, aquele evento já passou por aqui: responde `200` e vai embora. Funciona pra qualquer efeito colateral, inclusive os que não têm estado nenhum pra consultar depois.
+
+**Guarda por transição de estado.** O efeito só dispara se a transição realmente aconteceu, e quem responde isso é o banco, não o seu `if`:
+
+```sql
+UPDATE pagamento
+   SET status = 'APPROVED'
+ WHERE id = ? AND status = 'PENDING';
+```
+
+Se essa instrução afetou uma linha, você é quem fez a transição, e é você quem manda o e-mail. Se afetou zero, alguém chegou antes: sai calado. A contagem de linhas afetadas é o dado que autoriza o efeito colateral.
+
+A diferença entre as duas importa quando o mesmo fato chega por caminhos diferentes. Dedupe por id protege contra o mesmo evento repetido. Guarda por transição protege contra qualquer origem tentando fazer a mesma coisa duas vezes, inclusive dois eventos distintos que descrevem o mesmo pagamento.
+
+E tem o aviso que vale mais que as duas técnicas juntas: `SELECT` pra ver se já processei, `if` no código, `INSERT` depois, é o mesmo "contar e comparar" que produziu o overselling lá atrás. Duas reentregas simultâneas passam as duas pelo `SELECT`, as duas veem "ainda não processei", e as duas mandam o e-mail. A garantia precisa morar no banco, como unique ou como update condicional, e não no `if` da sua função.
+
+## O evento que chega fora de ordem
+
+Reentrega é fácil de perceber, porque chega igualzinho. Evento fora de ordem chega diferente e plausível, e é por isso que ele passa.
+
+O gateway te manda `pending` e depois `approved`. A rede embaralha, ou o seu consumidor tem duas réplicas, e você aplica `approved` primeiro e `pending` em seguida. Um pagamento aprovado volta a ficar pendente e o cliente perde o que já pagou.
+
+É contra isso que existe aquela chamada HTTP a mais lá do começo. Consultar o gateway em vez de ler o corpo do evento troca "o que esse evento afirma" por "qual é o estado agora", e a segunda pergunta não tem ordem pra respeitar. Não importa qual das entregas chegou primeiro: as duas vão perguntar a mesma coisa e receber a mesma resposta.
+
+Quando consultar não é opção, o caminho é guardar versão ou timestamp do evento na própria linha e recusar qualquer transição que venha de um evento mais velho que o último aplicado.
+
+## Escreva o teste que entrega duas vezes
+
+Teste de handler nasce com um vício de origem: quem escreve imagina o evento chegando uma vez. Monta o payload, chama o método, confere o estado, passa. O caso feliz e os casos de erro ficam todos cobertos, e o caso que a produção mais entrega não aparece em lugar nenhum.
+
+O teste que fecha esse buraco cabe em três linhas:
+
+```ts
+await service.handlePaymentWebhook(evento);
+await service.handlePaymentWebhook(evento);
+expect(notificacoes.enviarConfirmacao).toHaveBeenCalledTimes(1);
+```
+
+Repare no que ele afirma. Não é que o estado final está certo, porque isso o primeiro teste já garantia. É que o **efeito colateral** aconteceu uma vez só. Esse número, o `1`, é a coisa que nenhum outro teste da suíte está olhando.
+
+No texto anterior eu contei que troquei o gateway de pagamento a cinco dias do lançamento e deixei os dois webhooks ligados ao mesmo tempo, atrás de uma variável de ambiente, pra ter rollback barato. Continuo achando que foi a decisão certa. Só demorei a enxergar a outra metade dela: dois webhooks vivos são também o dobro de portas por onde o mesmo pagamento pode entrar.
+
+A pergunta que resolve isso não é como impedir o evento de chegar de novo, porque não dá pra impedir.
+
+É aquela chamada HTTP a mais, a que parece desperdício em qualquer diagrama de arquitetura. Ela é o preço de não precisar confiar na ordem em que os fatos chegam até você.
