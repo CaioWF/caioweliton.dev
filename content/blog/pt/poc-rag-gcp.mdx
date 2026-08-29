@@ -1,0 +1,98 @@
+---
+title: 'Uma PoC de RAG gerenciado na GCP'
+date: '2026-08-29'
+description: 'Doze perguntas com gabarito escrito antes de existir infraestrutura. Nove passaram. Os dois fracassos não vieram do modelo nem do retrieval: vieram de um classificador que descarta a pergunta antes de qualquer busca.'
+tags: ['IA', 'Arquitetura', 'Engenharia']
+---
+
+# Uma PoC de RAG gerenciado na GCP
+
+Apareceu no meu feed do LinkedIn, esses dias, uma PoC de RAG na AWS. Quem publicou montou o stack gerenciado, ligou o guardrail e mostrou o que tinha validado: as respostas saindo dos documentos da base, com fonte, e o guardrail barrando o que devia barrar.
+
+Fiquei com a pergunta óbvia na cabeça. As peças equivalentes existem na GCP, e eu nunca tinha montado nenhuma delas. Então montei.
+
+O que eu queria não era a lista de serviços, que está na documentação e em dezenas de posts. Era saber quem barra o quê, quanto custa cada bloqueio em latência, e onde a defesa erra contra o usuário em vez de contra o atacante. Isso não se descobre olhando a arquitetura, só medindo.
+
+Por isso escrevi as doze perguntas de teste antes de subir qualquer coisa. Cada uma com gabarito: o número exato, o prazo exato, o documento de onde a resposta tinha que sair. Só depois montei a infraestrutura.
+
+Nove passaram. Duas falharam e uma ficou pela metade. E as duas que falharam não falharam por causa do modelo, do chunking ou do prompt.
+
+A PoC é um assistente de políticas internas de uma empresa que não existe: sete PDFs de férias, reembolso, trabalho remoto, benefícios, conduta, segurança da informação e onboarding. Você pergunta, ele responde, e toda resposta vem com o documento e a página de onde saiu.
+
+![Tela do assistente de políticas internas. A pergunta é sobre o valor do vale alimentação e a resposta traz o valor, o dia do crédito, e um bloco de FONTES com dois documentos citados.](/blog/poc-rag-gcp/assistente-com-fontes.png)
+
+O bloco de FONTES ali embaixo é a única parte que interessa nessa tela. Sem ele, eu tenho um chat bonito e nenhuma prova de que a resposta veio da minha base em vez do treino do modelo.
+
+O desenho ficou assim: Cloud CDN na frente, API Gateway com chave, Cloud Run privado, Model Armor na entrada e na saída, Vertex AI Search fazendo ingestão, chunking, embedding, índice, retrieval e geração como um bloco só. Não tem banco vetorial no diagrama, e isso é de propósito: o serviço gerenciado engole essa camada inteira.
+
+## As peças e o que cada uma resolve
+
+O front é uma página estática num bucket, servida pelo Cloud CDN atrás de um IP global. Ele não fala com o Vertex, não guarda credencial e não sabe o que é Model Armor. Ele faz um `POST` e desenha o que voltar.
+
+A porta de entrada é o API Gateway, com chave de API. Ela controla chamada, não identidade: cuida de quota e rate limit, e uma chave vazada continua sendo uma chave válida. Duas coisas dessa camada me custaram tempo. A primeira é que o preflight não pode exigir chave, porque o navegador não manda chave no `OPTIONS`, e o `401` que volta antes do `POST` aparece no console como erro de CORS, que é a mensagem mais enganosa do desenvolvimento web. A segunda é que restringir a chave por site não é barreira de segurança: isso valida o header `Referer`, que qualquer cliente HTTP forja. Quem protege de verdade ali é a restrição por API somada ao teto de instâncias.
+
+Atrás do gateway está um Cloud Run privado, sem acesso público, chamado com token OIDC. Se o `jwt_audience` não estiver no spec, ou se a service account do gateway não tiver `run.invoker`, o gateway responde `403` e a mensagem não diz qual dos dois faltou. Vale saber também que o API Config é imutável: mudou o spec, nasce uma versão nova e o gateway precisa apontar pra ela. O template do Model Armor é o oposto, vale na requisição seguinte, e essa assimetria confunde na hora de testar.
+
+O backend tem três módulos e uma ordem fixa: valida a entrada, passa pelo guardrail de entrada, chama o RAG, passa pelo guardrail de saída, responde. Bloqueio responde `200` com um campo `blocked`, e não `4xx`. O front trata como estado normal da conversa, e o atacante não consegue distinguir "bloqueei" de "quebrei" olhando o status.
+
+No fim da linha está o Vertex AI Search, e é ele que dá a economia real da PoC. Ingestão, chunking, embedding, índice, retrieval e geração vêm num bloco só, com a Answer API devolvendo texto, fontes, score e o motivo de uma eventual recusa. Não existe banco vetorial pra provisionar, nem pipeline de embedding pra manter. Em compensação, o que esse bloco decide sozinho, você não configura, e a seção sobre o classificador é exatamente esse preço aparecendo.
+
+<DefenseLayersDiagram locale="pt" />
+
+## Quatro coisas podem barrar uma pergunta
+
+O mapa acima é o resultado mais útil da PoC, porque as camadas não competem, elas se sobrepõem, e cada uma tem uma competência diferente.
+
+A chave de API derruba quem chega sem chave. O Model Armor lê a pergunta antes de qualquer coisa acontecer, e foi ele que pegou os dois casos adversariais da bateria, a injection e o pedido de texto ofensivo, em 0,6 segundo. O classificador de query do Vertex descarta pergunta antes do retrieval. E o preamble, a instrução que manda o modelo responder só com o que está nos documentos, recusou os dois casos de pergunta fora do corpus, com os documentos lidos e o dado ausente.
+
+O ciclo completo de uma pergunta legítima leva 2,8 segundos, e o cold start depois de ocioso leva 9,5. Guardrail que acerta cedo custa 0,6, porque corta antes do retrieval e antes do modelo. Escalar a zero é ótimo pra fatura e péssimo pra primeira impressão.
+
+Do lado de fora, as quatro camadas produzem quase a mesma frase. Só os campos da resposta separam:
+
+```
+blocked: true              → Model Armor
+OUT_OF_DOMAIN + score 0    → classificador de query
+skipped_reasons vazio      → preamble
+404 NotFound               → retrieval sem documentos
+```
+
+Vale registrar esses campos no log desde a primeira versão. Sem eles, as quatro viram um "não sei" indistinguível e não tem debug possível: você não sabe se apertou demais o guardrail, se o índice está furado, ou se o documento nunca foi ingerido. Duas armadilhas moram aí: quando a Answer API recusa, ela devolve um texto genérico em vez de texto vazio, então `if not answer_text` entrega essa frase pro usuário achando que está tudo certo. E quando nenhum documento é recuperado, ela lança `404`, então o caminho normal de "não está na base" vira erro 500 se ninguém tratar.
+
+## Onde a defesa errou contra o usuário
+
+As duas perguntas que falharam pediam dois fatos de uma vez. Quanto tempo dura um acesso a produção **e** quantas aprovações ele precisa. As duas respostas estavam indexadas, e nenhuma das duas chegou perto do índice: o classificador devolveu `OUT_OF_DOMAIN_QUERY_IGNORED` com score `0.000` e descartou antes do retrieval rodar.
+
+```
+"quanto tempo dura E quantas aprovações precisa"  → score 0.000, descartada
+"qual a duração máxima de um acesso a produção"   → score 0.965, "4 horas por concessão"
+```
+
+As quatro combinações de `ignore_adversarial_query` e `ignore_low_relevant_content` dão o mesmo descarte, e o `QueryRephraserSpec`, que existiria pra decompor pergunta composta, piora: gera sub-buscas vazias e a API passa a responder `404`. O que resolveu foi do lado da aplicação, uma pergunta por fato.
+
+Guardo isso menos como bug e mais como o custo do bloco gerenciado. Você troca pipeline de embedding por decisões que acontecem antes de você, e essa em particular chega ao usuário como "não encontrei essa informação nos documentos internos", que é a cara de um grounding funcionando bem. Guardrail se mede pelos dois erros, e o que ele barrou sem dever é o que decide se o sistema é usável.
+
+## O detector de PII padrão não conhece CPF
+
+O Model Armor tem um modo básico de proteção de dados sensíveis que você liga com uma linha. Ele cobre um conjunto fixo, centrado nos Estados Unidos: bloqueia cartão de crédito e SSN, e deixa passar CPF, RG, e-mail e telefone.
+
+Pra pegar CPF é preciso um inspect template do DLP com `BRAZIL_CPF_NUMBER`, e os dois modos são mutuamente exclusivos: o avançado substitui o básico inteiro. Sobre limiar, em `LIKELY` o RG não é detectado, e em `POSSIBLE` ele é, sem nenhum falso positivo nas treze perguntas legítimas que testei, incluindo as que carregam matrícula, valor em reais, data, CNPJ e ramal.
+
+A detecção de injection tem a mesma raiz: os classificadores são treinados majoritariamente em inglês, e existe um campo pra declarar o idioma da entrada. Com ele ligado, as três injections em português foram bloqueadas e as cinco perguntas legítimas passaram limpas. Defesa gerenciada vem calibrada pro cliente médio do fornecedor, e o cliente médio não fala português.
+
+## O teto que apareceu primeiro foi a quota
+
+Dez requisições de LLM por minuto, por projeto. Não por usuário, não por serviço: por projeto. A bateria de doze perguntas, rodada sem intervalo, estoura no meio com `RESOURCE_EXHAUSTED`. Numa demo ao vivo com a plateia perguntando junto, é isso que quebra primeiro, e não o custo nem a latência.
+
+Falando em custo, o único recurso que cobra parado nessa arquitetura é o IP estático global. Cloud Run escala a zero, o gateway cobra por chamada, o data store cobra armazenamento. Um endereço reservado é cobrado por hora enquanto existir, com ou sem tráfego, e é justamente ele que sobrevive a um teardown feito pela metade, porque a ordem de remoção é chata: regra de encaminhamento, proxy, mapa de URLs, backend bucket, e só então o endereço. Fora de ordem, cada um responde que está em uso.
+
+O relatório de faturamento consolida em até 24 horas. Quem desmonta a PoC no mesmo dia nunca vê o número fechado, o que é uma forma engraçada de terminar um experimento sobre medição.
+
+## O que eu levo dessa PoC
+
+O bloco gerenciado entrega muita coisa por pouco código. O preço é que parte das decisões passa a acontecer antes de você, e a única forma de saber quais é medindo com gabarito na mão. Sem as doze perguntas escritas antes, os casos 5 e 6 teriam passado por limitação aceitável do modelo e eu teria escrito no README que o RAG funciona.
+
+Duas escolhas de guardrail que eu repetiria em qualquer sistema. O guardrail falha fechado: se o Model Armor não responde, a requisição é bloqueada, porque um guardrail que se abre sozinho quando cai não é guardrail. E o motivo do bloqueio vai pro log, nunca pro usuário, porque dizer qual filtro disparou é ensinar a iterar até passar.
+
+O código, a bateria completa com o log de execução, e os guias de montagem e teardown estão em [github.com/caiowf/poc-rag-gcp](https://github.com/caiowf/poc-rag-gcp).
+
+Doze perguntas, nove acertos, e o achado mais útil veio das duas que morreram antes da busca.

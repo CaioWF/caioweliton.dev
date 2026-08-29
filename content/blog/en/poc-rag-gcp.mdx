@@ -1,0 +1,98 @@
+---
+title: 'A managed RAG proof of concept on GCP'
+date: '2026-08-29'
+description: 'Twelve questions with ground truth written before any infrastructure existed. Nine passed. The two failures had nothing to do with the model or the retrieval: a classifier threw the question away before any search ran.'
+tags: ['IA', 'Arquitetura', 'Engenharia']
+---
+
+# A managed RAG proof of concept on GCP
+
+A RAG proof of concept on AWS showed up in my LinkedIn feed the other day. Whoever posted it wired up the managed stack, turned the guardrail on and showed what they had validated: answers coming out of the corpus, with citations, and the guardrail stopping what it was supposed to stop.
+
+The obvious question stuck with me. The equivalent pieces exist on GCP, and I had never built any of them. So I built it.
+
+What I wanted was never the service list, which is in the docs and in dozens of posts already. It was knowing which layer stops what, what each block costs in latency, and where the defense gets it wrong against the user instead of the attacker. You do not find that by looking at an architecture diagram. You find it by measuring.
+
+So I wrote the twelve test questions before deploying anything. Each one with ground truth attached: the exact number, the exact deadline, the document the answer had to come from. Only then did I build the infrastructure.
+
+Nine passed. Two failed and one landed halfway. And the two failures had nothing to do with the model, the chunking or the prompt.
+
+The proof of concept is an internal policy assistant for a company that does not exist: seven PDFs covering vacation, expenses, remote work, benefits, conduct, information security and onboarding. You ask, it answers, and every answer carries the document and the page it came from.
+
+![The internal policy assistant. The question asks for the meal allowance amount, and the answer gives the value, the day it is credited, and a SOURCES block citing two documents.](/blog/poc-rag-gcp/assistente-com-fontes.png)
+
+That SOURCES block at the bottom is the only part of the screen that matters. Without it I have a nice looking chat and no evidence that the answer came from my corpus instead of the model's training data.
+
+The shape came out like this: Cloud CDN up front, API Gateway with a key, private Cloud Run, Model Armor on the way in and on the way out, and Vertex AI Search doing ingestion, chunking, embedding, indexing, retrieval and generation as a single block. There is no vector database in the diagram, and that is the point: the managed service swallows that whole layer.
+
+## The pieces and what each one solves
+
+The front end is a static page in a bucket, served through Cloud CDN behind a global IP. It never talks to Vertex, holds no credential and knows nothing about Model Armor. It sends a `POST` and draws whatever comes back.
+
+The front door is API Gateway, with an API key. It controls calls, not identity: it handles quota and rate limiting, and a leaked key is still a valid key. Two things in that layer cost me time. First, the preflight cannot require a key, because browsers send no key on `OPTIONS`, and the `401` that comes back before the `POST` shows up in the console as a CORS error, which is the most misleading message in web development. Second, restricting the key by website is not a security barrier: it validates the `Referer` header, which any HTTP client forges. What actually protects that endpoint is the API restriction plus a cap on instances.
+
+Behind the gateway sits a private Cloud Run service, with no public access, called with an OIDC token. If `jwt_audience` is missing from the spec, or the gateway service account lacks `run.invoker`, the gateway answers `403` and the message will not tell you which of the two it was. Worth knowing too: the API Config is immutable, so changing the spec means a new version and a gateway update. The Model Armor template is the opposite, taking effect on the next request, and that asymmetry is confusing while you are testing.
+
+The backend is three modules in a fixed order: validate the input, run the input guardrail, call the RAG, run the output guardrail, answer. A block answers `200` with a `blocked` field rather than a `4xx`. The front end treats it as a normal conversational state, and an attacker cannot tell "blocked" from "crashed" by status code.
+
+At the end of the line is Vertex AI Search, and that is where the real saving lives. Ingestion, chunking, embedding, indexing, retrieval and generation come as one block, with the Answer API returning text, sources, a score and the reason behind any refusal. There is no vector database to provision and no embedding pipeline to maintain. In exchange, whatever that block decides on its own is not yours to configure, and the classifier section below is exactly that price showing up.
+
+<DefenseLayersDiagram locale="en" />
+
+## Four things can stop a question
+
+The map above is the most useful result of the whole exercise, because the layers do not compete, they overlap, and each one is good at something different.
+
+The API key drops calls with no key. Model Armor reads the question before anything else happens, and it caught both adversarial cases in the battery, the injection and the request for offensive text, in 0.6 seconds. The Vertex query classifier discards questions before retrieval. And the preamble, the instruction telling the model to answer only from the documents, refused both out of corpus questions, with the documents read and the data genuinely absent.
+
+A full round trip on a legitimate question takes 2.8 seconds, and a cold start after idle takes 9.5. A guardrail that fires early costs 0.6, because it cuts before retrieval and before the model. Scaling to zero is great for the bill and terrible for a first impression.
+
+From the outside, all four layers produce nearly the same sentence. Only the response fields tell them apart:
+
+```
+blocked: true              → Model Armor
+OUT_OF_DOMAIN + score 0    → query classifier
+skipped_reasons empty      → preamble
+404 NotFound               → retrieval with no documents
+```
+
+Log those fields from the first version. Without them the four collapse into one indistinguishable refusal and debugging stops being possible: you cannot tell an over tightened guardrail from a broken index from a document that was never ingested. Two traps live there. When the Answer API refuses, it returns a generic sentence rather than empty text, so `if not answer_text` hands that sentence to the user believing everything is fine. And when nothing is retrieved, it raises `404`, so the normal path of "that is not in the corpus" surfaces as a 500 unless someone handles it.
+
+## Where the defense got it wrong
+
+Both failing questions asked for two facts at once. How long a production access grant lasts **and** how many approvals it needs. Both answers were indexed, and neither question got anywhere near the index: the classifier returned `OUT_OF_DOMAIN_QUERY_IGNORED` with score `0.000` and dropped it before retrieval ran.
+
+```
+"how long does it last AND how many approvals"       → score 0.000, discarded
+"what is the maximum length of a production access"  → score 0.965, "4 hours per grant"
+```
+
+All four combinations of `ignore_adversarial_query` and `ignore_low_relevant_content` produce the same discard, and `QueryRephraserSpec`, which exists to decompose compound queries, makes it worse: empty sub searches, and the API answering `404`. The fix lived in the application, one fact per question.
+
+I file this less as a bug and more as the cost of the managed block. You trade an embedding pipeline for decisions that happen upstream of you, and this particular one reaches the user as "I could not find that in the internal documents", which looks exactly like grounding doing its job. A guardrail is measured by both errors, and what it stopped without cause is what decides whether the system is usable.
+
+## The default PII detector does not know what a CPF is
+
+Model Armor has a basic sensitive data mode you turn on with one line. It covers a fixed, US centric set: it blocks credit cards and SSNs, and lets Brazilian tax IDs, national IDs, emails and phone numbers through.
+
+Catching a CPF takes a DLP inspect template with `BRAZIL_CPF_NUMBER`, and the two modes are mutually exclusive: the advanced one replaces the basic one entirely. On thresholds, at `LIKELY` the national ID goes undetected, and at `POSSIBLE` it is caught, with no false positives across the thirteen legitimate questions I tested, including the ones carrying an employee number, a currency amount, a date, a company tax number and a phone extension.
+
+Injection detection has the same root: the classifiers are trained mostly on English, and there is a field to declare the input language. With it enabled, all three Portuguese injections were blocked and the five legitimate questions went through clean. Managed defense ships calibrated for the vendor's median customer, and the median customer does not speak Portuguese.
+
+## The ceiling I hit first was quota
+
+Ten LLM requests per minute, per project. Not per user, not per service: per project. The twelve case battery, run with no pacing, dies partway through with `RESOURCE_EXHAUSTED`. In a live demo with an audience asking along, that is what breaks first, well before cost or latency.
+
+On cost: the only resource here that bills while idle is the global static IP. Cloud Run scales to zero, the gateway bills per call, the data store bills for storage. A reserved address bills by the hour as long as it exists, traffic or no traffic, and it is exactly the thing that survives a half finished teardown, because removal order is fussy: forwarding rule, proxy, URL map, backend bucket, and only then the address. Out of order, each one reports that it is still in use.
+
+The billing report consolidates within 24 hours. Whoever tears the whole thing down the same day never sees the final number, which is a funny way to end an experiment about measurement.
+
+## What I take from this
+
+The managed block delivers a lot for very little code. The price is that some decisions now happen upstream of you, and the only way to learn which ones is to measure with ground truth in hand. Without those twelve questions written up front, cases 5 and 6 would have read as an acceptable model limitation and I would have written in the README that the RAG works.
+
+Two guardrail choices I would repeat anywhere. The guardrail fails closed: if Model Armor does not answer, the request is blocked, because a guardrail that opens itself when it falls over is not a guardrail. And the reason for a block goes to the log, never to the user, because naming the filter that fired teaches an attacker how to iterate past it.
+
+The code, the full battery with its execution log, and the build and teardown guides are at [github.com/caiowf/poc-rag-gcp](https://github.com/caiowf/poc-rag-gcp).
+
+Twelve questions, nine correct, and the most useful finding came from the two that died before the search.
