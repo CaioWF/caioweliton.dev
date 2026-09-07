@@ -1,0 +1,85 @@
+---
+title: 'Como implementei hash de senha com argon2id'
+date: '2026-09-07'
+description: 'O fluxo de cadastro e login usa três chamadas de biblioteca. A segurança de verdade mora nas quatro decisões em volta delas: parâmetro explícito, limite de tamanho, custo igual pra conta que existe e pra conta que não existe, e o binário certo em produção.'
+tags: ['Backend', 'Arquitetura', 'Engenharia']
+---
+
+# Como implementei hash de senha com argon2id
+
+O cadastro de conta num projeto de estudo de backend que eu mantenho usa três chamadas: `RawPassword.parse`, `PasswordHasher.hash`, `UserRepository.create`. A senha entra, vira hash, vai pro banco.
+
+A parte que dá trabalho não está em nenhuma das três.
+
+E isso não é sobre argon2id em si, a biblioteca já resolveu o algoritmo. É sobre as decisões que sobram em volta dela, que ninguém tira de graça só por ter escolhido a lib certa.
+
+## Os parâmetros ficam escritos no código, não no default da lib
+
+`@node-rs/argon2` tem valor default pra memória, tempo e paralelismo. Eu não uso nenhum deles.
+
+```ts
+const MEMORY_COST_KIB = 19 * 1024; // OWASP: 19 MiB
+const TIME_COST = 2;
+const PARALLELISM = 1;
+```
+
+São os parâmetros que o OWASP recomenda pra argon2id: 19 MiB de memória, duas iterações, um grau de paralelismo. Escrever eles como constante, comentados, em vez de deixar a chamada sem argumento nenhum, é a diferença entre "eu decidi isso" e "isso é o que a versão instalada hoje faz". Se a lib mudar o default numa atualização de patch, o meu custo de hash não muda junto. Ele só muda quando eu mudar a constante, de propósito, revisado.
+
+`memoryCost` é medido em kibibytes segundo a própria definição de tipo da lib instalada, então 19 MiB vira `19 * 1024`, não `19000` nem `19`. Esse tipo de conversão é exatamente onde um zero a mais ou a menos passa batido em code review, porque o número resultante (19456) não bate com nenhuma constante óbvia de cabeça.
+
+O hash que sai dessa chamada carrega os próprios parâmetros junto, no formato PHC: `$argon2id$v=19$m=19456,t=2,p=1$...`. Verificar depois não precisa saber que parâmetro foi usado, o hash já conta a própria história. Isso é o que deixa uma rotação de custo (subir memória daqui a um ano, por exemplo) inofensiva pra quem já tem senha antiga guardada: o hash velho continua se autodescrevendo, e o `verify` lê os parâmetros certos pra cada um.
+
+## argon2id não corta a senha, então o limite é meu
+
+bcrypt trunca em 72 bytes silenciosamente. Argon2id não trunca nada, ele hasheia o que você mandar, do tamanho que for.
+
+Isso parece detalhe cosmético até você imaginar o caso ruim: um endpoint público que aceita `password` sem limite de tamanho e chama `hash()` em cima dele. Cada byte a mais custa proporcionalmente mais CPU pra hashear. Um corpo de requisição de alguns megabytes de "senha" vira uma chamada de hash cara o suficiente pra segurar a thread, sem precisar de token, sem precisar de conta, só de um `POST` bem grande.
+
+Por isso o parse da senha crua já recusa fora de uma faixa antes de qualquer coisa tocar o hasher:
+
+```ts
+const MIN_LENGTH = 12;
+const MAX_LENGTH = 128;
+```
+
+Doze a cento e vinte e oito caracteres, medidos depois de normalização Unicode NFC, porque normalização muda tamanho e a checagem de tamanho sem normalizar primeiro checa a coisa errada. Nenhuma regra de composição além disso, maiúscula, número, símbolo, essas regras historicamente pioram senha, não melhoram. Só o limite que existe pra proteger o hasher, não pra proteger o usuário dele mesmo.
+
+Todo endpoint que joga input direto numa função cara antes de validar tamanho tem essa mesma abertura, com ou sem senha no meio: parser de JSON sem limite de body, resize de imagem sem limite de resolução, regex sem limite de tamanho de string rodando contra entrada de usuário. O nome muda, o formato do ataque é sempre o mesmo, fazer o sistema gastar caro processando algo barato de enviar.
+
+## Conta que não existe paga o mesmo argon2 que conta que existe
+
+O login tem duas formas de falhar que parecem diferentes por dentro e precisam parecer idênticas por fora: senha errada numa conta real, e e-mail que não corresponde a conta nenhuma.
+
+Se o segundo caso simplesmente retornasse mais rápido (sem chamar `argon2.verify` porque não tem digest pra comparar), o tempo de resposta virava um oráculo: um invasor testando uma lista de e-mails aprenderia quais existem só medindo quanto tempo cada tentativa demora. E-mail existente demora o tempo de um argon2 real, e-mail inexistente responde na hora.
+
+O fluxo fecha isso com uma constante que existe só pra ser paga:
+
+```ts
+const DUMMY_PASSWORD_DIGEST = PasswordDigest.fromHash(
+  '$argon2id$v=19$m=19456,t=2,p=1$ojgTJHQWW6DDI2jUT04LtQ$oo6QAFWQlb/edlGNlBTa2QATaHaaJthV48wZhEhTKis',
+);
+```
+
+Um digest argon2id de verdade, pré-computado, com os mesmos parâmetros de custo que qualquer digest real teria. Quando o e-mail não bate com conta nenhuma, o código verifica a senha recebida contra esse digest fixo, joga o resultado fora, e rejeita do mesmo jeito que rejeitaria uma senha errada. As duas rejeições saem do mesmo tipo de erro, sem campo de motivo, e agora custam o mesmo argon2 também. O tempo de resposta parou de responder a pergunta "esse e-mail existe".
+
+Você já viu a versão mais simples desse mesmo problema em qualquer endpoint de "esqueci minha senha" que responde `200` na hora pra e-mail inválido e demora um segundo pra e-mail válido porque só o segundo dispara o envio real. O vazamento não está no que a mensagem diz, está em quanto tempo ela demora pra dizer.
+
+## O binário que roda no seu PC não é o que roda em produção
+
+`@node-rs/argon2` é biblioteca nativa. Ela não é JavaScript puro, é um binário compilado pra uma plataforma e arquitetura específicas, com um wrapper em cima.
+
+`npm install` na sua máquina resolve o binário certo pra sua máquina. Empacotar esse `node_modules` e mandar pra um ambiente com plataforma ou arquitetura diferente (ARM em produção, x86 no notebook, por exemplo) empacota o binário errado, e nada avisa isso em tempo de build. O erro só aparece no primeiro cold start em produção, quando o runtime tenta carregar um binário nativo que não bate com o processador que está rodando ele.
+
+Isso é diferente de praticamente todo outro bug de dependência, porque passa limpo em: instalação local, teste local, build local, e review de código, que não vê binário nenhum, só o `package.json`. A primeira vez que ele aparece é exatamente na hora que dói mais, com uma conta real tentando logar num ambiente que acabou de subir.
+
+A defesa não é código, é processo: o artefato de deploy precisa ser instalado (ou pelo menos ter o binário nativo baixado) direcionado pra plataforma e arquitetura do runtime de destino, nunca herdado do ambiente de quem fez o build. Documentar isso como obrigação explícita da esteira de deploy, ao lado do dimensionamento de memória da função (que, na AWS Lambda, também decide quanta CPU a função ganha, não só quanta RAM), é o tipo de linha chata que não aparece em nenhum diagrama de arquitetura e que derruba login inteiro se ficar de fora.
+
+argon2 não é caso isolado. `sharp`, `sqlite3`, qualquer binding nativo empacotado errado tem o mesmo sintoma: passa limpo em toda etapa que não executa o binário de verdade, e só quebra na primeira execução real no lugar errado. Se o seu pipeline de build roda no mesmo tipo de máquina que vai rodar em produção, você nunca vê esse bug. Se não roda, ele está esperando o primeiro deploy pra um ambiente novo.
+
+## O algoritmo é a parte fácil
+
+Escolher argon2id em vez de bcrypt ou scrypt é uma leitura de dez minutos de RFC e uma linha de import. As quatro coisas acima não estão em nenhum RFC.
+
+Parâmetro explícito em vez de default silencioso. Limite de tamanho porque a lib não vai impor um por você. Custo igual pro caminho que existe e pro caminho que não existe. Binário certo pra plataforma certa, verificado antes de virar problema de produção.
+
+Nenhuma dessas quatro corrige um ataque que já aconteceu. Todas fecham, de antemão, um jeito de o sistema se comportar diferente do que parece que devia, e é exatamente aí, na distância entre o que o código parece fazer e o que ele faz de verdade sob um caso que ninguém testou, que mora o trabalho de implementar autenticação direito.

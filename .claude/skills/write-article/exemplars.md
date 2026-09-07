@@ -111,3 +111,6 @@ Anotar aqui quando o Caio recusar um trecho com motivo.
 
 ### Anedota plausível sobre o Caio, não verificada
 Rascunho inicial abria com "eu uso travessão desde antes dos LLMs", inferido em vez de checado. A memória `no-travessao-prose` e o corpus (0 travessões em 9 posts) diziam o oposto. A anedota real, tirada da design-note do projeto, era melhor. Regra: fato sobre o Caio se verifica, nunca se infere. Ver Guardrails no `SKILL.md`.
+
+### Título no formato "coisa que NUNCA..."
+`O estado que a suíte de testes nunca visita` foi rejeitado (post de refresh token / RS256, 2026-09-07). Padrão "X que nunca Y" soa gancho de blog genérico, não afirmação própria do Caio. Trocado por `Um refresh token tem cinco saídas, não duas`, número + contraste direto (não X, Y), sem a moldura do absoluto. Regra: título não usa "nunca"/"sempre" como o gancho central; se a ideia pede um extremo, ancorar em número medido ou contraste concreto em vez de advérbio absoluto. Ao trocar o título, revisar o fecho do post (M9): se o bookend resolvia a imagem do título antigo, ele precisa resolver a do novo.

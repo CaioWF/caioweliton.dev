@@ -1,0 +1,85 @@
+---
+title: 'How I implemented password hashing with argon2id'
+date: '2026-09-07'
+description: 'Registration and login run three library calls. The real security lives in four decisions around them: explicit cost parameters, a length limit, equal cost for the account that exists and the one that does not, and the right binary in production.'
+tags: ['Backend', 'Arquitetura', 'Engenharia']
+---
+
+# How I implemented password hashing with argon2id
+
+Account registration in a backend side project I maintain runs three calls: `RawPassword.parse`, `PasswordHasher.hash`, `UserRepository.create`. The password comes in, turns into a hash, goes to the database.
+
+The hard part is not in any of the three.
+
+And this is not really about argon2id, the library already solved the algorithm. It is about the decisions left over around it, none of which come for free just because you picked the right library.
+
+## The parameters live in the code, not in the library's default
+
+`@node-rs/argon2` ships a default for memory, time, and parallelism. I use none of them.
+
+```ts
+const MEMORY_COST_KIB = 19 * 1024; // OWASP: 19 MiB
+const TIME_COST = 2;
+const PARALLELISM = 1;
+```
+
+These are OWASP's recommended parameters for argon2id: 19 MiB of memory, two iterations, one degree of parallelism. Writing them as a named, commented constant instead of leaving the call with no arguments at all is the difference between "I decided this" and "this is whatever the currently installed version happens to do." If the library changes its default in a patch release, my hashing cost does not move with it. It only changes when I change the constant, on purpose, reviewed.
+
+`memoryCost` is measured in kibibytes per the installed version's own type definitions, so 19 MiB becomes `19 * 1024`, not `19000` or `19`. That kind of conversion is exactly where an extra or missing zero slips through code review, because the resulting number (19456) does not match any constant you'd recognize off the top of your head.
+
+The hash that call produces carries its own parameters with it, in PHC format: `$argon2id$v=19$m=19456,t=2,p=1$...`. Verifying it later does not need to know which parameters were used, the hash already tells its own story. That is what makes a future cost rotation (raising memory a year from now, say) harmless for anyone still holding an old password: the old hash keeps describing itself, and `verify` reads the right parameters for each one.
+
+## argon2id does not truncate, so the limit is mine to set
+
+bcrypt silently truncates at 72 bytes. Argon2id truncates nothing, it hashes whatever you send it, at whatever length.
+
+That sounds cosmetic until you picture the bad case: a public endpoint that accepts `password` with no length limit and calls `hash()` directly on it. Every extra byte costs proportionally more CPU to hash. A request body of a few megabytes of "password" turns into a hash call expensive enough to tie up the thread, no token needed, no account needed, just a large enough `POST`.
+
+That is why parsing the raw password already rejects anything outside a range before it ever touches the hasher:
+
+```ts
+const MIN_LENGTH = 12;
+const MAX_LENGTH = 128;
+```
+
+Twelve to a hundred and twenty-eight characters, measured after Unicode NFC normalization, because normalization changes length, and checking length before normalizing checks the wrong thing. No composition rule beyond that, no uppercase, digit, or symbol requirement, those historically make passwords worse, not better. Just the limit that exists to protect the hasher, not to protect the user from themselves.
+
+Any endpoint that feeds input straight into an expensive function before validating its size carries this same opening, password or not: a JSON parser with no body limit, an image resize with no resolution cap, a regex with no bound on the string it runs against user input. The name changes, the shape of the attack does not: make the system spend a lot processing something cheap to send.
+
+## The account that does not exist pays the same argon2 as the one that does
+
+Login has two ways to fail that look different on the inside and need to look identical on the outside: a wrong password on a real account, and an email that matches no account at all.
+
+If the second case simply returned faster, because there is no digest to compare against, response time would become an oracle: an attacker running through a list of emails would learn which ones exist just by timing each attempt. A real email takes the time of an actual argon2 call, a fake one answers instantly.
+
+The flow closes that with a constant that exists purely to be paid:
+
+```ts
+const DUMMY_PASSWORD_DIGEST = PasswordDigest.fromHash(
+  '$argon2id$v=19$m=19456,t=2,p=1$ojgTJHQWW6DDI2jUT04LtQ$oo6QAFWQlb/edlGNlBTa2QATaHaaJthV48wZhEhTKis',
+);
+```
+
+A real, precomputed argon2id digest, carrying the same cost parameters any real digest would. When the email matches no account, the code verifies the submitted password against this fixed digest, discards the result, and rejects it the same way it would reject a wrong password. Both rejections come out of the same error type, with no reason field, and now cost the same argon2 call too. Response time stopped answering the question "does this email exist".
+
+You have already seen the simpler version of this same problem in any "forgot my password" endpoint that returns `200` instantly for an invalid email and takes a second for a valid one, because only the valid one actually triggers a send. The leak is never in what the message says, it is in how long it takes to say it.
+
+## The binary on your machine is not the one production runs
+
+`@node-rs/argon2` is a native library. It is not plain JavaScript, it is a binary compiled for a specific platform and architecture, with a thin wrapper on top.
+
+`npm install` on your machine resolves the right binary for your machine. Packaging that `node_modules` and shipping it to an environment with a different platform or architecture (ARM in production, x86 on your laptop, say) packages the wrong binary, and nothing about the build warns you. The failure only shows up on the first cold start in production, when the runtime tries to load a native binary that does not match the processor actually running it.
+
+That is unlike almost every other dependency bug, because it passes clean through local install, local tests, local builds, and code review, none of which ever execute a binary, they only see `package.json`. The first time it shows up is exactly the moment it hurts most, with a real account trying to log in on an environment that just came up.
+
+The defense is not code, it is process: the deploy artifact needs to be installed (or at least have its native binary fetched) targeting the destination runtime's platform and architecture, never inherited from whatever machine happened to build it. Writing that down as an explicit obligation of the deploy pipeline, next to the function's memory sizing (which, on AWS Lambda, also decides how much CPU the function gets, not just how much RAM), is the kind of boring line that never shows up in an architecture diagram and takes down login entirely if it gets skipped.
+
+argon2 is not a special case. `sharp`, `sqlite3`, any native binding packaged wrong shows the same symptom: it passes clean through every stage that does not execute the real binary, and only breaks on the first real execution in the wrong place. If your build pipeline runs on the same kind of machine production runs on, you never see this bug. If it does not, it is waiting for the first deploy to a new environment.
+
+## The algorithm is the easy part
+
+Choosing argon2id over bcrypt or scrypt is a ten-minute read of an RFC and one line of import. The four things above are not in any RFC.
+
+Explicit parameters instead of a silent default. A length limit because the library will not impose one for you. Equal cost for the path that exists and the one that does not. The right binary for the right platform, checked before it becomes a production incident.
+
+None of these four fixes an attack that already happened. All four close, ahead of time, some way the system would otherwise behave differently from how it looks like it should, and that is exactly where implementing authentication properly lives: in the distance between what the code looks like it does and what it actually does under a case nobody tested.
