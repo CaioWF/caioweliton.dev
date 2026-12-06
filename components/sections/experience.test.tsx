@@ -4,8 +4,16 @@ import userEvent from '@testing-library/user-event'
 import { Experience } from './experience'
 
 describe('Experience', () => {
-  test('mostra os cargos da primeira empresa empilhados por padrão', () => {
+  test('mostra a primeira empresa por padrão', () => {
     render(<Experience locale="pt" />)
+    expect(screen.getByText('Desenvolvedor Full Stack Sênior')).toBeInTheDocument()
+    expect(screen.queryByText('Desenvolvedor de Software Pleno')).not.toBeInTheDocument()
+  })
+
+  test('empresa com mais de um cargo mostra os cargos empilhados', async () => {
+    const user = userEvent.setup()
+    render(<Experience locale="pt" />)
+    await user.click(screen.getByRole('tab', { name: /Compass UOL/ }))
     expect(screen.getByText('Desenvolvedor de Software Sênior')).toBeInTheDocument()
     expect(screen.getByText('Desenvolvedor de Software Pleno')).toBeInTheDocument()
   })

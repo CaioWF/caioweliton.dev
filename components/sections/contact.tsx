@@ -16,8 +16,8 @@ export function Contact({ locale }: { locale: Locale }) {
           </h2>
           <p className="max-w-md mx-auto text-muted mb-9 leading-relaxed">
             {locale === 'pt'
-              ? 'Aberto a oportunidades, colaborações e conversas sobre arquitetura e liderança técnica.'
-              : 'Open to opportunities, collaborations and conversations about architecture and technical leadership.'}
+              ? 'Aberto a colaborações e conversas sobre arquitetura e liderança técnica.'
+              : 'Open to collaborations and conversations about architecture and technical leadership.'}
           </p>
           <a href={`mailto:${site.email}`}
             className="inline-block font-mono text-sm bg-accent hover:bg-accent-strong text-white rounded-md px-9 py-3.5 transition-colors mb-10">

@@ -22,7 +22,6 @@ export const projects: Project[] = [
     },
     stack: ['NestJS', 'Prisma', 'PostgreSQL', 'React', 'TypeScript', 'Clerk', 'Mercado Pago'],
     live: 'https://ibolao.cqlabs.com.br',
-    highlight: true,
   },
   {
     slug: 'keel',

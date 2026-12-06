@@ -13,6 +13,42 @@ export type Job = {
 
 export const experience: Job[] = [
   {
+    company: 'Contabilizei',
+    period: { pt: 'nov 2026 - atual', en: 'Nov 2026 - Present' },
+    roles: [
+      {
+        title: { pt: 'Desenvolvedor Full Stack Sênior', en: 'Senior Full Stack Developer' },
+        period: { pt: 'nov 2026 - atual', en: 'Nov 2026 - Present' },
+        bullets: {
+          pt: ['Atuo como **desenvolvedor full stack sênior**, sustentando e evoluindo o produto atual.'],
+          en: ['Work as a **senior full stack developer**, maintaining and evolving the current product.'],
+        },
+      },
+    ],
+    stack: ['Node.js', 'TypeScript', 'React', 'Google Cloud (GCP)', 'Kubernetes', 'PostgreSQL', 'Redis', 'LLMs', 'Codex'],
+  },
+  {
+    company: 'Hub XP',
+    period: { pt: 'set 2026 - nov 2026', en: 'Sep 2026 - Nov 2026' },
+    roles: [
+      {
+        title: { pt: 'Desenvolvedor de Software Sênior', en: 'Senior Software Developer' },
+        period: { pt: 'set 2026 - nov 2026', en: 'Sep 2026 - Nov 2026' },
+        bullets: {
+          pt: [
+            'Sustento o **checkout** e as **integrações** de um **grande portal de educação**, atuando em Node.js + TypeScript no back-end e React no front-end, com MongoDB.',
+            'Mantenho serviços **serverless na AWS** (Lambda, SQS), acompanhando a saúde das aplicações via CloudWatch.',
+          ],
+          en: [
+            'Support the **checkout** and **integrations** of a **large education portal**, working with Node.js + TypeScript on the back-end and React on the front-end, with MongoDB.',
+            'Maintain **serverless services on AWS** (Lambda, SQS), tracking application health through CloudWatch.',
+          ],
+        },
+      },
+    ],
+    stack: ['Node.js', 'TypeScript', 'React', 'MongoDB', 'Serverless', 'AWS Lambda', 'Amazon SQS', 'Amazon CloudWatch', 'GitHub', 'Claude Code'],
+  },
+  {
     company: 'Compass UOL',
     period: { pt: 'jan 2022 - ago 2026', en: 'Jan 2022 - Aug 2026' },
     roles: [
