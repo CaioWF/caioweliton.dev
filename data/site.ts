@@ -13,7 +13,7 @@ export const site = {
   location: { pt: 'Quixadá, Ceará', en: 'Quixadá, Ceará, Brazil' },
   // Início de carreira (estágio) — anos de experiência são CALCULADOS, nunca hardcoded.
   careerStart: '2020-03',
-  available: true,
+  available: false,
   socials: {
     github: 'https://github.com/caiowf',
     linkedin: 'https://www.linkedin.com/in/caio-weliton',

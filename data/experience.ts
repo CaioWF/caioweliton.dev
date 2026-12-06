@@ -36,12 +36,12 @@ export const experience: Job[] = [
         period: { pt: 'set 2026 - nov 2026', en: 'Sep 2026 - Nov 2026' },
         bullets: {
           pt: [
-            'Sustento o **checkout** e as **integrações** de um **grande portal de educação**, atuando em Node.js + TypeScript no back-end e React no front-end, com MongoDB.',
-            'Mantenho serviços **serverless na AWS** (Lambda, SQS), acompanhando a saúde das aplicações via CloudWatch.',
+            'Sustentei o **checkout** e as **integrações** de um **grande portal de educação**, atuando em Node.js + TypeScript no back-end e React no front-end, com MongoDB.',
+            'Mantive serviços **serverless na AWS** (Lambda, SQS), acompanhando a saúde das aplicações via CloudWatch.',
           ],
           en: [
-            'Support the **checkout** and **integrations** of a **large education portal**, working with Node.js + TypeScript on the back-end and React on the front-end, with MongoDB.',
-            'Maintain **serverless services on AWS** (Lambda, SQS), tracking application health through CloudWatch.',
+            'Supported the **checkout** and **integrations** of a **large education portal**, working with Node.js + TypeScript on the back-end and React on the front-end, with MongoDB.',
+            'Maintained **serverless services on AWS** (Lambda, SQS), tracking application health through CloudWatch.',
           ],
         },
       },
